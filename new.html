@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>3D Bike Simulation — Fixed Crash & Live Location</title>
+<style>
+  :root{ --bg:#071019; --ui:#dbe6ff; }
+  html,body{height:100%;margin:0;font-family:Inter,Segoe UI,system-ui,-apple-system,Roboto,Arial;}
+  body{background:linear-gradient(180deg,#071019,#0b1220); color:var(--ui); overflow:hidden;}
+  /* Start screen */
+  #start-screen{ position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background-size:cover; background-position:center; }
+  #start-btn{ padding:18px 40px; font-size:24px; border-radius:16px; border:none; cursor:pointer;
+    background:linear-gradient(90deg,#0b1220,#121826); color:var(--ui); box-shadow:0 8px 30px rgba(0,0,0,0.7);}
+  /* Stage */
+  #game { display:none; width:100vw; height:100vh; position:relative; }
+  canvas { display:block; width:100%; height:100%; background:#081018; }
+  /* HUD & controls */
+  #speedHud { position:fixed; left:20px; top:20px; background:rgba(0,0,0,0.45);
+    padding:10px 14px; border-radius:10px; font-weight:700; font-size:18px; }
+  #locHud { position:fixed; left:20px; top:64px; background:rgba(0,0,0,0.35);
+    padding:8px 10px; border-radius:8px; font-size:14px; color:#bfe7ff; max-width:360px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+  .controls { position:fixed; bottom:28px; left:50%; transform:translateX(-50%); display:flex; gap:12px; z-index:40;}
+  .control-btn{ padding:12px 18px; border-radius:10px; border:1px solid rgba(255,255,255,0.06);
+    background:linear-gradient(180deg,#101316,#0b0f12); color:var(--ui); font-weight:800; cursor:pointer; }
+  .sideBtn { position:fixed; right:20px; top:20px; padding:10px 12px; border-radius:8px; }
+  #crackOverlay{ position:fixed; inset:0; pointer-events:none; display:none; background-size:cover; background-position:center; z-index:60; }
+  /* Night toggle */
+  #nightToggle { position:fixed; right:20px; top:68px; padding:8px 12px; border-radius:8px; cursor:pointer; }
+  /* small mobile tweaks */
+  @media (max-width:700px) { #locHud{max-width:180px;font-size:12px;} .control-btn{padding:10px 12px; font-size:14px;} }
+</style>
+</head>
+<body>
+
+<!-- START PAGE -->
+<div id="start-screen" style="background-image:url('bike_3d_cover.jpg');">
+  <button id="start-btn">START SIMULATION</button>
+</div>
+
+<!-- GAME -->
+<div id="game">
+  <canvas id="gameCanvas"></canvas>
+
+  <div id="speedHud">Speed: <span id="speedVal">0</span> km/h</div>
+  <div id="locHud">📍 Loc: waiting for GPS...</div>
+
+  <div class="controls">
+    <button class="control-btn" id="btnAccel">ACCELERATE</button>
+    <button class="control-btn" id="btnBrake">BRAKE</button>
+    <button class="control-btn" id="btnReset">RESET</button>
+  </div>
+
+  <button id="btnCrash" class="control-btn sideBtn" style="right:140px; top:20px; background:linear-gradient(180deg,#7b0f0f,#3b0707);">CRASH</button>
+  <button id="btnToggleNight" class="control-btn sideBtn" style="right:20px; top:20px;">Night Mode</button>
+
+  <div id="crackOverlay" style="background-image:url('glass_crack.png');"></div>
+</div>
+
+<script>
+/* ===============================
+   Configuration & State
+   =============================== */
+const CRASH_SPEED = 80; // crash allowed only at or above this speed
+const MAX_SPEED = 140;
+const ACCEL_RATE =2.8;   // km/h per tick (adjust for feel)
+const BRAKE_RATE = 12;    // km/h per press / heavy decel
+const FRICTION = 0.98;    // slow down over time
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W = canvas.width = window.innerWidth;
+let H = canvas.height = window.innerHeight;
+
+let state = {
+  speed: 0,
+  crashed: false,
+  roadOffset: 0,
+  night: false,
+  latitude: null,
+  longitude: null
+};
+
+/* ===============================
+   Assets (place in ./assets/)
+   - bike_front_3d.png
+   - road_loop.jpg
+   - side_buildings.png
+   - speedometer.png
+   - engine.mp3, brake.mp3, crash.mp3
+   - glass_crack.png
+   - bike_3d_cover.jpg
+   =============================== */
+const imgRoad = new Image(); imgRoad.src = 'road_loop.jpg';
+const imgBike = new Image(); imgBike.src = 'bike-removebg-preview.png';
+const imgBuildings = new Image(); imgBuildings.src = 'side_buildings.png';
+const imgSpeedo = new Image(); imgSpeedo.src = 'speedometer.png';
+const crackOverlay = document.getElementById('crackOverlay');
+
+const engineAudio = new Audio('engine.mp3'); engineAudio.loop = true; engineAudio.volume = 0.35;
+const brakeAudio = new Audio('brake.mp3'); brakeAudio.volume = 0.7;
+const crashAudio = new Audio('crash.mp3'); crashAudio.volume = 0.9;
+
+/* ===============================
+   UI refs
+   =============================== */
+const speedVal = document.getElementById('speedVal');
+const locHud = document.getElementById('locHud');
+const startScreen = document.getElementById('start-screen');
+const gameDiv = document.getElementById('game');
+const btnAccel = document.getElementById('btnAccel');
+const btnBrake = document.getElementById('btnBrake');
+const btnCrash = document.getElementById('btnCrash');
+const btnReset = document.getElementById('btnReset');
+const btnToggleNight = document.getElementById('btnToggleNight');
+const startBtn = document.getElementById('start-btn');
+
+/* ===============================
+   Resize
+   =============================== */
+function onResize(){
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', onResize);
+
+/* ===============================
+   Live Location
+   =============================== */
+function startLiveLocation(){
+  if(!navigator.geolocation) {
+    locHud.innerText = '📍 Location not supported';
+    return;
+  }
+  navigator.geolocation.watchPosition(pos => {
+    state.latitude = pos.coords.latitude;
+    state.longitude = pos.coords.longitude;
+    locHud.innerText = `📍 Lat: ${state.latitude.toFixed(5)}, Lon: ${state.longitude.toFixed(5)}`;
+  }, err => {
+    locHud.innerText = '📍 Location denied or unavailable';
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 6000 });
+}
+
+/* ===============================
+   Controls
+   =============================== */
+btnAccel.addEventListener('pointerdown', () => accelerate());
+btnBrake.addEventListener('click', brake);
+btnReset.addEventListener('click', resetSim);
+btnCrash.addEventListener('click', attemptCrash);
+
+btnToggleNight.addEventListener('click', () => { 
+  state.night = !state.night; 
+  btnToggleNight.innerText = state.night ? 'Day Mode' : 'Night Mode'; 
+});
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if(k === 'w' || k === 'arrowup') accelerate();
+  if(k === 's' || k === 'arrowdown') brake();
+  if(k === 'c') attemptCrash();
+  if(k === ' ') resetSim();
+});
+
+/* ===============================
+   🚀 ACCELERATE (Single Tap = +5)
+   =============================== */
+function accelerate(){
+  if(state.crashed) { alert('Bike is crashed — reset to continue.'); return; }
+
+  // SINGLE PRESS = +5
+  state.speed = Math.min(MAX_SPEED, state.speed + 5);
+
+  if(engineAudio.paused) engineAudio.play().catch(()=>{});
+}
+
+/* ===============================
+   🛑 BRAKE
+   =============================== */
+function brake(){
+  if(state.crashed) { alert('Bike is crashed — reset to continue.'); return; }
+  state.speed = Math.max(0, state.speed - BRAKE_RATE);
+
+  try { brakeAudio.currentTime = 0; brakeAudio.play(); } catch(e){}
+}
+
+/* ===============================
+   💥 CRASH (No ESP32)
+   =============================== */
+function attemptCrash(){
+  if(state.crashed){ 
+    alert('Crash already reported. Press Reset.'); 
+    return; 
+  }
+  if(state.speed >= CRASH_SPEED){
+    state.crashed = true;
+    crackOverlay.style.display = 'block';
+    try { crashAudio.currentTime = 0; crashAudio.play(); } catch(e){}
+    alert('🚨 Crash detected!');
+  } else {
+    alert('Speed too low for a crash!');
+  }
+}
+
+/* ===============================
+   🔄 RESET BIKE
+   =============================== */
+function resetSim(){
+  state.crashed = false;
+  state.speed = 0;
+  crackOverlay.style.display = 'none';
+  updateHud();
+}
+
+/* ===============================
+   🎮 HOLD-ACCEL for smooth speed
+   =============================== */
+let accelHold = false;
+
+btnAccel.addEventListener('pointerdown', () => {
+  accelHold = true;
+  holdAccelTick();
+});
+btnAccel.addEventListener('pointerup', () => accelHold = false);
+btnAccel.addEventListener('pointerleave', () => accelHold = false);
+
+function holdAccelTick(){
+  if(!accelHold || state.crashed) return;
+
+  state.speed = Math.min(MAX_SPEED, state.speed + ACCEL_RATE);
+
+  setTimeout(holdAccelTick, 120);
+}
+
+/* Prevent scroll with arrows */
+window.addEventListener('keydown', (e) => {
+  if([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) 
+    e.preventDefault();
+});
+
+/* ===============================
+   MAIN RENDER LOOP (NO FRICTION!)
+   =============================== */
+let lastT = performance.now();
+function loop(t){
+  const dt = Math.min(40, t - lastT) / 16.666;
+  lastT = t;
+
+  // ❌ REMOVED FRICTION — Speed will NOT decrease automatically
+  if(state.crashed){
+    try { engineAudio.pause(); } catch(e){}
+  }
+
+  // Road movement
+  state.roadOffset -= state.speed * 0.9 * dt;
+
+  drawScene();
+  updateHud();
+
+  if(state.speed > 2 && !state.crashed){
+    if(engineAudio.paused) engineAudio.play().catch(()=>{});
+    engineAudio.volume = Math.min(0.9, 0.2 + (state.speed / MAX_SPEED) * 0.8);
+  } else {
+    try { engineAudio.pause(); } catch(e){}
+  }
+
+  requestAnimationFrame(loop);
+}
+
+/* ===============================
+   Draw Scene
+   =============================== */
+function drawScene(){
+  ctx.clearRect(0,0,W,H);
+
+  // sky / night mode
+  if(state.night){
+    ctx.fillStyle = '#030514';
+    ctx.fillRect(0,0,W,H);
+  } else {
+    ctx.fillStyle = '#6aa6ff';
+    ctx.fillRect(0,0,W,H*0.45);
+    ctx.fillStyle = '#3b3b3b';
+    ctx.fillRect(0,H*0.45,W,H*0.55);
+  }
+
+  // buildings
+  if(imgBuildings.complete && imgBuildings.naturalWidth){
+    const bx = -((state.roadOffset*0.18) % W);
+    ctx.drawImage(imgBuildings, bx, H*0.12, W, H*0.22);
+    ctx.drawImage(imgBuildings, bx+W, H*0.12, W, H*0.22);
+  }
+
+  // road
+  if(imgRoad.complete && imgRoad.naturalWidth){
+    const ry = -((state.roadOffset) % H);
+    ctx.drawImage(imgRoad, 0, ry-H, W, H);
+    ctx.drawImage(imgRoad, 0, ry, W, H);
+  }
+
+  // center dashed line
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+  ctx.lineWidth = 6;
+  ctx.setLineDash([24,30]);
+  ctx.beginPath();
+  ctx.moveTo(W/2, 0);
+  ctx.lineTo(W/2, H);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // bike sprite
+  const bikeW = Math.min(520, W*0.42);
+  const bikeH = bikeW * 1.1;
+  if(imgBike.complete && imgBike.naturalWidth){
+    ctx.drawImage(imgBike, (W/2)-(bikeW/2), H - bikeH - 40, bikeW, bikeH);
+  }
+
+  // speedometer
+  if(imgSpeedo.complete){
+    const size = Math.min(260, W*0.18);
+    const sx = 24;
+    const sy = H - size - 22;
+    ctx.drawImage(imgSpeedo, sx, sy, size, size);
+
+    ctx.save();
+    ctx.translate(sx + size/2, sy + size/2);
+    const angle = (state.speed / MAX_SPEED) * 2.4 - 1.2;
+    ctx.rotate(angle);
+    ctx.fillStyle = 'tomato';
+    ctx.fillRect(0, -4, size*0.42, 8);
+    ctx.restore();
+  }
+
+  if(state.night){
+    ctx.fillStyle = 'rgba(0,8,20,0.25)';
+    ctx.fillRect(0,0,W,H);
+  }
+
+  if(state.speed > 80 && !state.crashed){
+    const shakeX = (Math.random()-0.5) * 6;
+    const shakeY = (Math.random()-0.5) * 6;
+    canvas.style.transform = `translate(${shakeX}px, ${shakeY}px)`;
+  } else {
+    canvas.style.transform = 'translate(0,0)';
+  }
+}
+
+/* ===============================
+   HUD update
+   =============================== */
+function updateHud(){
+  speedVal.innerText = Math.round(state.speed);
+}
+
+/* ===============================
+   Start screen
+   =============================== */
+startBtn.addEventListener('click', () => {
+  startScreen.style.display = 'none';
+  gameDiv.style.display = 'block';
+  startLiveLocation();
+  lastT = performance.now();
+  requestAnimationFrame(loop);
+});
+
+updateHud();
+</script>
+</body>
+</html>
